@@ -289,6 +289,16 @@ textarea::placeholder,.in::placeholder{color:var(--label3)}
 .prow.inactive .av,.prow.inactive .nm-in{opacity:.45}
 .toks.off .tok{opacity:.55}
 .toks.off .tok:hover{opacity:1}
+
+/* Ziehen und Ablegen */
+[data-drag]{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+@media(hover:hover){[data-drag]{cursor:grab}}
+.zone{transition:box-shadow .2s,background .2s}
+.zone.over{box-shadow:inset 0 0 0 2.5px var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--cell))}
+.tok.dragging{opacity:.25}
+.ghost{position:fixed;z-index:70;margin:0;pointer-events:none;background:var(--cell)!important;box-shadow:0 14px 34px rgba(0,0,0,.25),0 0 0 .5px var(--sep);transition:none!important;will-change:transform}
+body.is-dragging,body.is-dragging *{cursor:grabbing!important}
+.toks.off .tok{opacity:.6}
 /* Vollbild */
 body.board .page{max-width:none}
 @media(min-width:700px){body.board .tabbar{left:max(16px,env(safe-area-inset-left));transform:none}
@@ -381,6 +391,11 @@ const Eng = (() => {
     [...groups.keys()].sort((a, b) => b - a).forEach(g => order.push(...shuffle(groups.get(g))));
     return { play: order.slice(0, Math.max(0, need)), rest: order.slice(Math.max(0, need)) };
   }
+  // Rangfolge für „Wer spielt?“: Sieger (falls Regel an) > längste Wartezeit > wenigste Spiele (falls Regel an).
+  // Gleiche Werte bekommen gleiche Punktzahl; dort entscheidet lineup() per Los.
+  function priority(o) {
+    return (o.winOn && o.isWinner ? 1e9 : 0) + (o.wait || 0) * 1e4 + (o.fairOn ? Math.max(0, Math.min(9999, (o.maxGames || 0) - (o.games || 0))) : 0);
+  }
   // Teamgrößen gleichmäßig; welches Team ggf. einen mehr hat, wird gemischt
   function sizes(n, T) {
     T = Math.max(1, Math.min(T, n));
@@ -401,11 +416,13 @@ const Eng = (() => {
   }
   const HARD = 1000;
   // Kosten, wenn zwei Spieler im selben Team landen. Hängt nur von Rollen, Regeln und Historie ab, nie von Name oder Reihenfolge.
-  function buildCost(ids, roleOf, rules, ps) {
+  function buildCost(ids, roleOf, rules, ps, strengthOf) {
     const n = ids.length, C = new Float64Array(n * n);
     const on = rules.filter(r => r.on);
     const spread = new Set(on.filter(r => r.type === 'spread').map(r => r.role));
     const variety = on.some(r => r.type === 'variety');
+    const balance = on.some(r => r.type === 'balance') && typeof strengthOf === 'function';
+    const str = balance ? ids.map(strengthOf) : null;
     const pr = new Map();
     on.forEach(r => { if (r.type === 'never' || r.type === 'always') pr.set(key(r.a, r.b), (pr.get(key(r.a, r.b)) || 0) + (r.type === 'never' ? HARD : -HARD)); });
     for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
@@ -415,6 +432,8 @@ const Eng = (() => {
       const k = key(ids[i], ids[j]);
       if (pr.has(k)) c += pr.get(k);
       if (variety) { const h = ps.count.get(k) || 0; c += h * h * 10 + (ps.last.has(k) ? 15 : 0); }
+      // Stärke ausgleichen: zwei Starke oder zwei Schwache im selben Team kosten etwas
+      if (balance) c += 40 * str[i] * str[j];
       C[i * n + j] = C[j * n + i] = c;
     }
     return C;
@@ -481,7 +500,7 @@ const Eng = (() => {
     teams.forEach(t => { for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) { total++; if (!ps.count.get(key(t[i], t[j]))) fresh++; } });
     return { viol, total, fresh };
   }
-  return { randInt, rand01, shuffle, pick, fillUp, lineup, sizes, key, pairStats, buildCost, assign, check };
+  return { randInt, rand01, shuffle, pick, fillUp, lineup, priority, sizes, key, pairStats, buildCost, assign, check };
 })();
 {
 const $ = s => document.querySelector(s);
@@ -544,17 +563,40 @@ function addPlayers(s, text) {
   return n;
 }
 /* Die eine Regel für die Töpfe: Sieger bleiben drin, dann wer am längsten wartet, Gleichstand entscheidet das Los. */
+function gamesOf(s) {
+  const g = {};
+  s.history.forEach(r => r.teams.forEach(t => t.forEach(id => { g[id] = (g[id] || 0) + 1; })));
+  return g;
+}
+const ruleIs = (s, type) => s.rules.some(r => r.type === type && r.on);
+/* Punktzahl für „Wer spielt?“: Sieger > Wartezeit > wenigste Spiele; Gleichstand = Los */
+function scorer(s, winnerIds) {
+  const g = gamesOf(s), pool = s.players.filter(act), maxG = Math.max(0, ...pool.map(p => g[p.id] || 0));
+  const winOn = ruleIs(s, 'winners'), fairOn = ruleIs(s, 'fairtime'), win = winnerIds || new Set();
+  return id => { const p = s.players.find(x => x.id === id); return Eng.priority({ winOn, isWinner: win.has(id), wait: p.wait || 0, fairOn, games: g[id] || 0, maxGames: maxG }); };
+}
+/* Die Töpfe nach der Regel neu füllen */
 function arrangePots(s, winnerIds) {
   const pool = s.players.filter(act);
-  const need = s.set.teams * s.set.size;
-  const win = winnerIds || new Set();
-  const { play } = Eng.lineup(pool.map(p => p.id), need, id => win.has(id) ? WIN : (s.players.find(p => p.id === id).wait || 0));
+  const { play } = Eng.lineup(pool.map(p => p.id), s.set.teams * s.set.size, scorer(s, winnerIds));
   const inSet = new Set(play);
   pool.forEach(p => { p.pot = inSet.has(p.id) ? 'in' : 'out'; });
 }
+/* Vor dem Auslosen: Topf „Spielen“ genau auf das Format bringen, eigene Änderungen bleiben sonst erhalten */
+function fitPots(s) {
+  const pool = s.players.filter(act), n = s.set.teams * s.set.size;
+  const ins = pool.filter(p => p.pot === 'in'), outs = pool.filter(p => p.pot !== 'in');
+  if (ins.length > n) { const { rest } = Eng.lineup(ins.map(p => p.id), n, scorer(s)); rest.forEach(id => { s.players.find(p => p.id === id).pot = 'out'; }); return -rest.length; }
+  if (ins.length < n && outs.length) { const { play } = Eng.lineup(outs.map(p => p.id), n - ins.length, scorer(s)); play.forEach(id => { s.players.find(p => p.id === id).pot = 'in'; }); return play.length; }
+  return 0;
+}
+function BUILTIN() {
+  return [{ id: 'r4', type: 'winners', on: true }, { id: 'r5', type: 'fairtime', on: true }, { id: 'r3', type: 'variety', on: true }, { id: 'r6', type: 'balance', on: false }];
+}
+const BUILT = new Set(['winners', 'fairtime', 'variety', 'balance']);
 function fresh() {
-  const s = { players: [], roles: ['TW', 'Trainer'], set: { teams: 4, size: 4 }, v5: true, board: false, phase: 'pots', cur: null, history: [], tab: 'game',
-    rules: [{ id: 'r1', type: 'spread', role: 'TW', on: true }, { id: 'r2', type: 'spread', role: 'Trainer', on: true }, { id: 'r3', type: 'variety', on: true }] };
+  const s = { players: [], roles: ['TW', 'Trainer'], set: { teams: 4, size: 4 }, v5: true, v6: true, board: false, phase: 'pots', cur: null, history: [], tab: 'game',
+    rules: BUILTIN().concat([{ id: 'r1', type: 'spread', role: 'TW', on: true }, { id: 'r2', type: 'spread', role: 'Trainer', on: true }]) };
   addPlayers(s, SAMPLE);
   arrangePots(s);
   return s;
@@ -571,12 +613,23 @@ if (!S.v5) {
   if (S.cur) { delete S.cur.bench; delete S.cur.dest; }
   if (S.phase !== 'teams' || !S.cur) { S.phase = 'pots'; S.cur = null; arrangePots(S); }
 }
+if (!S.v6) {
+  S.v6 = true;
+  if (S.set.teams === 3 && S.set.size === 6) { S.set.teams = 4; S.set.size = 4; }
+  BUILTIN().forEach(r => { if (!S.rules.some(x => x.type === r.type)) S.rules.push(r); });
+  if (S.phase !== 'teams' || !S.cur) arrangePots(S);
+}
 const ui = { sel: null, stack: [], toast: null, fs: false, edit: false, reveal: null, seg: 'table', ruleSheet: false, draft: { type: 'spread', role: 'TW', a: '', b: '' }, bulk: '', newRole: '', msg: '', mixing: false, alert: null };
 const P = id => S.players.find(p => p.id === id);
 const roleOf = id => (P(id) || {}).role || 'Spieler';
 const nameOf = id => (P(id) || {}).name || '–';
 const team = i => TEAMS[i % TEAMS.length];
 const need = () => S.set.teams * S.set.size;
+function strengthFn() {
+  const w = {}, g = {};
+  S.history.forEach(r => r.teams.forEach((t, i) => t.forEach(id => { g[id] = (g[id] || 0) + 1; if (r.winners.includes(i)) w[id] = (w[id] || 0) + 1; })));
+  return id => g[id] ? ((w[id] || 0) + 1) / (g[id] + 2) - 0.5 : 0;
+}
 
 /* ---------- Rückgängig ---------- */
 function remember() { ui.stack.push(JSON.stringify(S)); if (ui.stack.length > 50) ui.stack.shift(); }
@@ -602,9 +655,9 @@ const seg = (opts, cur, a, extra = '') => {
   return `<div class="segc ${extra}${i < 0 ? ' none' : ''}" style="--n:${opts.length};--i:${Math.max(0, i)}" role="group">${opts.map(o => `<button data-act="${a}" data-v="${o[0]}" aria-pressed="${o[0] === cur}">${o[1]}</button>`).join('')}</div>`;
 };
 const waitB = p => p.wait > 0 ? `<span class="wt" title="Wartet seit ${plural(p.wait, 'Runde', 'Runden')}">${I.clock}${p.wait}</span>` : '';
-function tok(p, a) {
+function tok(p, a, drag) {
   const inner = `${av(p)}<span>${esc(p.name)}</span>${tag(p)}${waitB(p)}`;
-  return a ? `<button class="tok${ui.sel === p.id ? ' sel' : ''}" data-k="${p.id}" data-act="${a}" data-id="${p.id}">${inner}</button>` : `<span class="tok" data-k="${p.id}">${inner}</span>`;
+  return a ? `<button class="tok${ui.sel === p.id ? ' sel' : ''}" data-k="${p.id}" data-act="${a}" data-id="${p.id}"${drag ? ` data-drag="${p.id}"` : ''}>${inner}</button>` : `<span class="tok" data-k="${p.id}">${inner}</span>`;
 }
 const stepper = (f, v, min, max) => `<div class="stepper"><button data-act="step" data-f="${f}" data-d="-1" aria-label="weniger" ${v <= min ? 'disabled' : ''}>${I.minus}</button><i></i><button data-act="step" data-f="${f}" data-d="1" aria-label="mehr" ${v >= max ? 'disabled' : ''}>${I.plus}</button></div>`;
 const delIc = key => `<button class="del-ic${ui.reveal === key ? ' open' : ''}" data-act="reveal" data-key="${esc(key)}" aria-label="Löschen anzeigen">${I.minusC}</button>`;
@@ -613,22 +666,28 @@ const RULE_TEXT = 'Nach jeder Runde stellt die App neu auf: Sieger bleiben drin,
 
 /* ---------- Spieltag ---------- */
 function vGame() { return S.phase === 'teams' && S.cur ? vTeams() : vPots(); }
+function ruleSummary() {
+  const first = ruleIs(S, 'winners') ? 'Sieger bleiben drin, dann kommt, wer am längsten wartet' : 'Zuerst kommt, wer am längsten wartet';
+  const fair = ruleIs(S, 'fairtime') ? ', danach wer bisher weniger gespielt hat' : '';
+  return `Nach jeder Runde stellt die App neu auf: ${first}${fair}. Bei Gleichstand entscheidet das Los.`;
+}
 function vPots() {
-  const ins = S.players.filter(p => act(p) && p.pot === 'in').sort(byName), outs = S.players.filter(p => act(p) && p.pot === 'out').sort((a, b) => b.wait - a.wait || byName(a, b)), off = S.players.filter(p => !act(p)).sort(byName);
-  const T = S.set.teams, n = need(), d = ins.length;
+  const ins = S.players.filter(p => act(p) && p.pot === 'in').sort(byName), outs = S.players.filter(p => act(p) && p.pot !== 'in').sort((a, b) => b.wait - a.wait || byName(a, b)), off = S.players.filter(p => !act(p)).sort(byName);
+  const T = S.set.teams, n = need(), d = ins.length, avail = ins.length + outs.length;
   let info;
-  if (d === n) info = `Passt genau: ${d} Spieler für ${T} Teams à ${S.set.size}.`;
-  else if (d < T * 2) info = `Zu wenige Spieler im Topf „Spielen“ für ${T} Teams.`;
-  else if (d > n) info = `${d} im Topf, ${d - n} mehr als Plätze. Einige Teams bekommen einen Spieler mehr.`;
-  else info = `${d} im Topf, ${n - d} weniger als Plätze. Einige Teams haben einen Spieler weniger.`;
-  const toks = (list, k) => `<div class="toks${ui.mixing && k === 'in' ? ' jiggle' : ''}">${list.length ? list.map(p => tok(p, 'toggle')).join('') : `<p class="empty">${k === 'in' ? 'Niemand im Topf' : 'Niemand pausiert'}</p>`}</div>`;
-  return `${lt(`Runde ${S.history.length + 1}`, 'Aufstellung prüfen, dann auslosen. Antippen verschiebt einen Spieler.')}
+  if (avail < n) info = `Nur ${avail} aktive Spieler für ${n} Plätze. Die Teams werden gleichmäßig kleiner.`;
+  else if (d === n) info = `Passt genau: ${T} Teams à ${S.set.size}.`;
+  else if (d > n) info = `${d - n} zu viel im Topf „Spielen“. Beim Auslosen gehen ${d - n} nach der Regel in die Pause.`;
+  else info = `Es fehlen ${n - d} im Topf „Spielen“. Beim Auslosen kommen ${n - d} nach der Regel aus der Pause dazu.`;
+  const zone = (z, head, list, empty, foot, action = '') => `<section class="sec"><div class="sec-h"><h2>${head}</h2>${action}</div><div class="group zone" data-zone="${z}"><div class="toks${ui.mixing && z === 'in' ? ' jiggle' : ''}${z === 'off' ? ' off' : ''}">${list.length ? list.map(p => tok(p, z === 'off' ? 'activate' : 'toggle', true)).join('') : `<p class="empty">${empty}</p>`}</div></div>${foot ? `<p class="sec-f">${foot}</p>` : ''}</section>`;
+  return `${lt(`Runde ${S.history.length + 1}`, 'Spieler zwischen den Töpfen hin und her ziehen oder antippen.')}
   ${section('Format', `<div class="row"><span class="rl">Teams</span><span class="big-v">${T}</span>${stepper('teams', T, 2, 8)}</div><div class="row"><span class="rl">Spieler pro Team</span><span class="big-v">${S.set.size}</span>${stepper('size', S.set.size, 2, 15)}</div>`, info)}
   <div class="pots">
-    ${section(`<span class="sdot" style="--c:var(--green)"></span>Spielen <span class="cnt">${d}</span>`, toks(ins, 'in'), '', '<button class="link" data-act="arrange">Neu verteilen</button>')}
-    ${section(`<span class="sdot" style="--c:var(--orange)"></span>Pause <span class="cnt">${outs.length}</span>`, toks(outs, 'out'), `${RULE_TEXT} Die Uhr zeigt, wie viele Runden jemand schon wartet.`, outs.length ? '<button class="link" data-act="allIn">Alle spielen</button>' : '')}
+    ${zone('in', `<span class="sdot" style="--c:var(--green)"></span>Spielen <span class="cnt">${d}/${n}</span>`, ins, 'Hierher ziehen', '', '<button class="link" data-act="arrange">Neu verteilen</button>')}
+    ${zone('out', `<span class="sdot" style="--c:var(--orange)"></span>Pause <span class="cnt">${outs.length}</span>`, outs, 'Niemand pausiert', `${ruleSummary()} Die Uhr zeigt, wie viele Runden jemand schon wartet.`, outs.length ? '<button class="link" data-act="allIn">Alle spielen</button>' : '')}
   </div>
-  ${off.length ? section(`Deaktiviert <span class="cnt">${off.length}</span>`, `<div class="toks off">${off.map(p => tok(p, 'activate')).join('')}</div>`, 'Werden nie ausgelost. Antippen holt den Spieler zurück. Deaktivieren geht im Kader.') : ''}`;
+  ${zone('off', `<span class="sdot" style="--c:var(--label3)"></span>Deaktiviert <span class="cnt">${off.length}</span>`, off, 'Hierher ziehen, wer heute fehlt oder verletzt ist', 'Deaktivierte werden nie ausgelost, ihre Statistik bleibt. Antippen holt jemanden zurück in „Spielen“.')}
+  <p class="hint">Am iPad: Spieler kurz gedrückt halten, dann ziehen.</p>`;
 }
 function vTeams() {
   const c = S.cur, ps = Eng.pairStats(S.history), chk = Eng.check(c.teams, roleOf, S.rules, ps), anyWin = c.winners.length > 0;
@@ -653,7 +712,7 @@ function vTeams() {
   return `${lt(`Runde ${S.history.length + 1}`, sub)}
   <div class="teams${c.teams.length <= 4 ? ' fit' : ''}" style="--tc:${Math.min(4, c.teams.length)}">${cards}</div>
   ${checks.length ? `<div class="checks">${checks.join('')}</div>` : ''}
-  ${paused.length ? section(`<span class="sdot" style="--c:var(--orange)"></span>Pause <span class="cnt">${paused.length}</span>`, `<div class="toks">${paused.map(p => tok(p, 'pick')).join('')}</div>`, `Zum Einwechseln hier antippen, dann das Wechselzeichen beim Spieler, der raus soll. ${RULE_TEXT}`) : ''}`;
+  ${paused.length ? section(`<span class="sdot" style="--c:var(--orange)"></span>Pause <span class="cnt">${paused.length}</span>`, `<div class="toks">${paused.map(p => tok(p, 'pick')).join('')}</div>`, `Zum Einwechseln hier antippen, dann das Wechselzeichen beim Spieler, der raus soll. ${ruleSummary()}`) : ''}`;
 }
 /* Tauschen: zwei Spieler nacheinander antippen */
 function where(id) { const t = S.cur.teams.findIndex(tm => tm.includes(id)); return t; }
@@ -675,6 +734,9 @@ function pick(id) {
 /* ---------- Kader ---------- */
 function ruleText(r) {
   if (r.type === 'variety') return 'Abwechslung<small>Wer schon zusammen gespielt hat, wird möglichst getrennt</small>';
+  if (r.type === 'winners') return 'Sieger bleiben drin<small>Das Siegerteam spielt die nächste Runde wieder</small>';
+  if (r.type === 'fairtime') return 'Gleiche Spielzeit<small>Bei Gleichstand kommt zuerst, wer bisher weniger gespielt hat. Sieger und Wartezeit gehen vor.</small>';
+  if (r.type === 'balance') return 'Stärke ausgleichen<small>Spieler mit hoher Siegquote landen in verschiedenen Teams</small>';
   if (r.type === 'spread') return `${esc(r.role)} nie im selben Team`;
   return `${esc(nameOf(r.a))} und ${esc(nameOf(r.b))}<small>${r.type === 'never' ? 'Nie' : 'Immer'} im selben Team</small>`;
 }
@@ -685,12 +747,14 @@ function vPlayers() {
     <span class="rl"><input class="nm-in" type="text" data-f="name" data-id="${p.id}" value="${esc(p.name)}" aria-label="Name" enterkeyhint="done"><small>${!act(p) ? 'Deaktiviert' : p.pot === 'in' ? 'Spielt' : `Pause${p.wait ? ' · wartet ' + plural(p.wait, 'Runde', 'Runden') : ''}`}</small></span>
     <label class="popup"><select data-f="role" data-id="${p.id}" aria-label="Rolle von ${esc(p.name)}">${roles.map(r => opt(r, p.role)).join('')}</select>${I.chev}</label>
     ${ui.edit ? delBtn('p:' + p.id, 'del', p.id) : sw(act(p), 'active', p.id, p.name + ' aktiv')}</div>`;
-  const rrow = r => `<div class="row">${ui.edit && r.type !== 'variety' ? delIc('r:' + r.id) : ''}<span class="rl">${ruleText(r)}</span>${ui.edit && r.type !== 'variety' ? delBtn('r:' + r.id, 'ruleDel', r.id) : sw(r.on, 'ruleOn', r.id, 'Regel')}</div>`;
+  const rrow = r => { const own = !BUILT.has(r.type); return `<div class="row">${ui.edit && own ? delIc('r:' + r.id) : ''}<span class="rl">${ruleText(r)}</span>${ui.edit && own ? delBtn('r:' + r.id, 'ruleDel', r.id) : sw(r.on, 'ruleOn', r.id, 'Regel')}</div>`; };
+  const lineupRules = S.rules.filter(r => r.type === 'winners' || r.type === 'fairtime'), teamRules = S.rules.filter(r => r.type !== 'winners' && r.type !== 'fairtime');
   const orow = r => `<div class="row">${ui.edit ? delIc('o:' + r) : ''}<span class="rl">${esc(r)}<small>${plural(S.players.filter(p => p.role === r).length, 'Spieler', 'Spieler')}</small></span>${ui.edit ? delBtn('o:' + r, 'delRole', r) : ''}</div>`;
   return `${lt('Kader', `${plural(ps.length, 'Spieler', 'Spieler')} · ${aktiv} aktiv`)}
   ${section('Hinzufügen', `<div class="row"><textarea id="bulk" data-f="bulk" rows="2" placeholder="Ein Name pro Zeile, z. B. Ben: TW">${esc(ui.bulk)}</textarea></div><button class="row link-row" data-act="bulkAdd">${I.plusC}<span>Hinzufügen</span></button>`, ui.msg ? esc(ui.msg) : 'Rolle mit Doppelpunkt angeben, etwa „Ben: TW“ oder „Tom: Trainer“. Mehrere Namen gehen auch mit Komma.')}
   ${section(`Spieler <span class="cnt">${ps.length}</span>`, ps.map(prow).join('') || '<div class="row"><span class="rl" style="color:var(--label3)">Noch keine Spieler</span></div>', 'Schalter aus heißt deaktiviert, etwa bei Verletzung oder wenn jemand heute fehlt. Deaktivierte werden nie ausgelost, ihre Statistik bleibt.')}
-  ${section('Regeln', S.rules.map(rrow).join('') + `<button class="row link-row" data-act="ruleSheet">${I.plusC}<span>Regel hinzufügen</span></button>`, 'Rollen verteilen oder zwei Spieler bewusst trennen bzw. zusammen spielen lassen.')}
+  ${section('Regeln: Wer spielt?', lineupRules.map(rrow).join(''), 'Reihenfolge: Sieger, dann längste Wartezeit, dann gleiche Spielzeit. Bei Gleichstand entscheidet das Los.')}
+  ${section('Regeln: Teams', teamRules.map(rrow).join('') + `<button class="row link-row" data-act="ruleSheet">${I.plusC}<span>Regel hinzufügen</span></button>`, 'Rollen verteilen oder zwei Spieler bewusst trennen bzw. zusammen spielen lassen.')}
   ${section('Rollen', `<div class="row"><span class="rl">Spieler<small>Standardrolle</small></span></div>` + S.roles.map(orow).join('') + `<div class="row"><input class="in" id="newRole" data-f="newRole" value="${esc(ui.newRole)}" placeholder="Neue Rolle, z. B. Stürmer" aria-label="Neue Rolle" enterkeyhint="done"><button class="link" data-act="addRole">Hinzufügen</button></div>`)}
   ${section('', '<button class="row danger" data-act="askResetStats">Statistik zurücksetzen</button><button class="row danger" data-act="askResetAll">Alles zurücksetzen</button>')}`;
 }
@@ -789,8 +853,8 @@ function navRight() {
 function dock() {
   if (S.tab !== 'game') return '';
   if (S.phase !== 'teams' || !S.cur) {
-    const d = S.players.filter(p => act(p) && p.pot === 'in').length;
-    return `<button class="btn-prom" data-act="draw" ${d < 2 || ui.mixing ? 'disabled' : ''}>${ui.mixing ? '<span class="spin"></span>Wird gemischt …' : I.shuffle + 'Teams auslosen'}</button>`;
+    const d = S.players.filter(act).length;
+    return `<button class="btn-prom" data-act="draw" ${d < 2 || ui.mixing ? 'disabled' : ''}>${ui.mixing ? '<span class="spin"></span>Wird gemischt …' : `${I.shuffle}Auslosen · ${S.set.teams} × ${S.set.size}`}</button>`;
   }
   if (ui.sel && P(ui.sel)) {
     const inTeam = where(ui.sel) >= 0;
@@ -840,7 +904,7 @@ function drawTeams(fast) {
   ui.mixing = false;
   if (play.length < 2) { render(); return; }
   const sz = Eng.sizes(play.length, S.set.teams);
-  const C = Eng.buildCost(play, roleOf, S.rules, Eng.pairStats(S.history));
+  const C = Eng.buildCost(play, roleOf, S.rules, Eng.pairStats(S.history), strengthFn());
   const teams = Eng.assign(play.length, sz, C).teams.map(m => m.map(i => play[i]));
   S.cur = { teams, winners: [] };
   S.phase = 'teams';
@@ -849,6 +913,9 @@ function drawTeams(fast) {
 function startDraw() {
   if (ui.mixing) return;
   remember();
+  const moved = fitPots(S);
+  if (moved > 0) showToast(`${plural(moved, 'Spieler', 'Spieler')} aus der Pause dazugeholt`);
+  else if (moved < 0) showToast(`${plural(-moved, 'Spieler', 'Spieler')} nach der Regel in die Pause`);
   if (RM) { drawTeams(true); return; }
   ui.mixing = true;
   render();
@@ -949,6 +1016,7 @@ document.addEventListener('change', e => {
   else if (f === 'db') { ui.draft.b = el.value; render(); }
 });
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && DR.active) { dragFinish(true); return; }
   if (e.key === 'Escape') { if (ui.sel) { A.pickCancel(); return; } if (ui.alert) A.alertCancel(); else if (ui.ruleSheet) A.ruleCancel(); else if (S.board) A.full(); return; }
   const t = e.target, field = t.closest && t.closest('input,textarea,select');
   if ((e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z') && !field) { e.preventDefault(); undo(); return; }
@@ -964,6 +1032,68 @@ document.addEventListener('keydown', e => {
     else if (e.key === 'r' || e.key === 'R') A.remix();
   } else if (e.key === 'Enter' && !onBtn) startDraw();
 });
+
+/* ---------- Ziehen und Ablegen (Maus und Touch) ---------- */
+const DR = { src: null };
+function dragReset() { clearTimeout(DR.timer); cancelAnimationFrame(DR.raf); Object.keys(DR).forEach(k => { if (k !== 'suppress') delete DR[k]; }); DR.src = null; }
+function dragBegin(el, x, y, touch) { dragReset(); DR.src = el; DR.id = el.dataset.drag; DR.sx = x; DR.sy = y; DR.lx = x; DR.ly = y; DR.touch = touch; if (touch) DR.timer = setTimeout(() => dragActivate(), 260); }
+function dragActivate() {
+  if (!DR.src || !DR.src.isConnected) { dragReset(); return; }
+  DR.active = true;
+  const r = DR.src.getBoundingClientRect();
+  DR.ox = DR.sx - r.left; DR.oy = DR.sy - r.top; DR.r0 = r;
+  const g = DR.src.cloneNode(true);
+  g.classList.add('ghost'); g.removeAttribute('data-k');
+  g.style.left = r.left + 'px'; g.style.top = r.top + 'px'; g.style.width = r.width + 'px';
+  document.body.appendChild(g); DR.ghost = g;
+  DR.src.classList.add('dragging');
+  document.body.classList.add('is-dragging');
+  try { if (navigator.vibrate) navigator.vibrate(8); } catch (e) {}
+  dragMove(DR.lx, DR.ly);
+  const loop = () => { if (!DR.active) return; const y = DR.ly, h = innerHeight; if (y < 90) window.scrollBy(0, -10); else if (y > h - 150) window.scrollBy(0, 10); DR.raf = requestAnimationFrame(loop); };
+  DR.raf = requestAnimationFrame(loop);
+}
+function dragMove(x, y) {
+  if (!DR.src) return;
+  DR.lx = x; DR.ly = y;
+  if (!DR.active) {
+    const dist = Math.hypot(x - DR.sx, y - DR.sy);
+    if (DR.touch) { if (dist > 10) dragReset(); return; }
+    if (dist < 5) return;
+    dragActivate();
+    return;
+  }
+  DR.ghost.style.transform = `translate(${x - DR.ox - DR.r0.left}px,${y - DR.oy - DR.r0.top}px) rotate(-2deg) scale(1.06)`;
+  const under = document.elementFromPoint(x, y), z = under && under.closest('[data-zone]');
+  if (z !== DR.zone) { if (DR.zone) DR.zone.classList.remove('over'); DR.zone = z; if (z) z.classList.add('over'); }
+}
+function dragFinish(cancel) {
+  if (!DR.active) { dragReset(); return; }
+  const id = DR.id, zoneEl = DR.zone, gr = DR.ghost.getBoundingClientRect();
+  DR.ghost.remove(); if (zoneEl) zoneEl.classList.remove('over');
+  DR.src.classList.remove('dragging'); document.body.classList.remove('is-dragging');
+  DR.suppress = true; setTimeout(() => { DR.suppress = false; }, 400);
+  dragReset();
+  const p = P(id);
+  if (cancel || !zoneEl || !p) return;
+  const z = zoneEl.dataset.zone, cur = !act(p) ? 'off' : p.pot === 'in' ? 'in' : 'out';
+  if (z === cur) return;
+  remember();
+  if (z === 'off') { p.active = false; p.pot = 'out'; }
+  else { if (cur === 'off') p.wait = 0; p.active = true; p.pot = z; }
+  render();
+  const el = document.querySelector(`#view [data-k="${id}"]`);
+  if (el && !RM) { const a = el.getBoundingClientRect(); el.animate([{ transform: `translate(${gr.left - a.left}px,${gr.top - a.top}px) scale(1.06)` }, { transform: 'none' }], { duration: 380, easing: 'cubic-bezier(.34,1.3,.64,1)' }); }
+}
+document.addEventListener('mousedown', e => { const el = e.button === 0 && e.target.closest('[data-drag]'); if (el) { dragBegin(el, e.clientX, e.clientY, false); } });
+document.addEventListener('mousemove', e => { if (DR.src) { dragMove(e.clientX, e.clientY); if (DR.active) e.preventDefault(); } });
+document.addEventListener('mouseup', () => { if (DR.src) dragFinish(false); });
+document.addEventListener('touchstart', e => { const el = e.target.closest && e.target.closest('[data-drag]'); if (el && e.touches.length === 1) dragBegin(el, e.touches[0].clientX, e.touches[0].clientY, true); }, { passive: true });
+document.addEventListener('touchmove', e => { if (!DR.src) return; const t = e.touches[0]; if (DR.active) e.preventDefault(); dragMove(t.clientX, t.clientY); }, { passive: false });
+document.addEventListener('touchend', e => { if (!DR.src) return; if (DR.active) e.preventDefault(); dragFinish(false); }, { passive: false });
+document.addEventListener('touchcancel', () => { if (DR.src) dragFinish(true); });
+document.addEventListener('click', e => { if (DR.suppress) { DR.suppress = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+document.addEventListener('contextmenu', e => { if (e.target.closest && e.target.closest('[data-drag]')) e.preventDefault(); });
 const onScroll = () => $('#nav').classList.toggle('scrolled', window.scrollY > 30);
 window.addEventListener('scroll', onScroll, { passive: true });
 render();
