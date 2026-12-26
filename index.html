@@ -338,14 +338,15 @@ body.board .team .row{font-size:18px;min-height:54px}body.board .team .av{width:
 /* Wischzeilen */
 .srow{position:relative;overflow:hidden}
 .srow+.srow::before{content:"";position:absolute;top:0;left:62px;right:0;height:1px;background:var(--sep);transform:scaleY(.5);transform-origin:top;z-index:2}
-.sacts{position:absolute;top:0;bottom:0;left:0;display:flex;width:184px}
+.sacts{position:absolute;top:0;bottom:0;left:0;display:flex;width:184px;visibility:hidden;transition:visibility 0s .45s}
+.srow.open .sacts,.srow.swiping .sacts,.srow:has(.sacts :focus-visible) .sacts{visibility:visible;transition:none}
 .sa{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:#fff;font-size:12px;font-weight:600;letter-spacing:0}
 .sa svg{width:21px;height:21px}
 .sa-edit{background:var(--blue)}.sa-del{background:var(--red)}
 .sfront{position:relative;z-index:1;display:flex;align-items:center;gap:12px;min-height:58px;padding:8px 16px;background:var(--cell);transition:transform .4s var(--spring);touch-action:pan-y;-webkit-user-select:none;user-select:none}
 .srow.open .sfront,.srow:has(.sacts :focus-visible) .sfront{transform:translateX(184px)}
 .srow.inactive .av,.srow.inactive .rl{opacity:.45}
-@media(hover:hover){.sfront{cursor:grab}}
+@media(hover:hover){.sfront{cursor:pointer}.sfront:hover{background-image:linear-gradient(var(--fill3),var(--fill3))}}
 .link-like .rl{font-size:15px;line-height:20px;color:var(--label2)}
 .link-like>svg{width:18px;height:18px;flex:none}
 /* Menü */
@@ -379,7 +380,6 @@ body.board .team .row{font-size:18px;min-height:54px}body.board .team .av{width:
 
 /* ---------- v11: Startseite, Geräte ---------- */
 .sfront{cursor:pointer}
-.sfront:active{background:var(--fill3)}
 .plus-l{display:inline-flex;align-items:center;gap:4px}.plus-l svg{width:16px;height:16px}
 @media(min-width:900px){.setup-grid{display:grid;grid-template-columns:minmax(0,380px) minmax(0,1fr);gap:0 28px;align-items:start}.col-a{position:sticky;top:calc(env(safe-area-inset-top) + 64px)}}
 @media(max-width:480px){.has-lbl .lbl{display:none}.has-lbl{width:44px;padding:0}}
@@ -1280,9 +1280,9 @@ function swMove(x, y, ev) {
   if (!SW.f) return;
   const dx = x - SW.x0, dy = y - SW.y0;
   if (!SW.dir) {
-    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-    SW.dir = Math.abs(dx) > Math.abs(dy) ? 'h' : 'v';
-    if (SW.dir === 'h') { SW.f.style.transition = 'none'; if (ui.swiped && ui.swiped !== SW.row.dataset.sid) closeSwipe(); }
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 10) return;
+    SW.dir = Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.8 ? 'h' : 'v';
+    if (SW.dir === 'h') { SW.f.style.transition = 'none'; SW.row.classList.add('swiping'); if (ui.swiped && ui.swiped !== SW.row.dataset.sid) closeSwipe(); }
   }
   if (SW.dir !== 'h') return;
   if (ev && ev.cancelable) ev.preventDefault();
@@ -1298,6 +1298,7 @@ function swEnd() {
     const open = SW.cur > SWW * 0.4;
     SW.f.style.transition = ''; SW.f.style.transform = '';
     SW.row.classList.toggle('open', open);
+    const row = SW.row; setTimeout(() => row.classList.remove('swiping'), 450);
     ui.swiped = open ? SW.row.dataset.sid : null;
     SW.suppress = true; setTimeout(() => { SW.suppress = false; }, 350);
   }
@@ -1374,7 +1375,7 @@ document.addEventListener('touchcancel', () => { if (DR.src) dragFinish(true); }
 document.addEventListener('click', e => { if (DR.suppress) { DR.suppress = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
 document.addEventListener('contextmenu', e => { if (e.target.closest && e.target.closest('[data-drag]')) e.preventDefault(); });
 
-const onScroll = () => $('#nav').classList.toggle('scrolled', window.scrollY > 30);
+const onScroll = () => { $('#nav').classList.toggle('scrolled', window.scrollY > 30); if (SW.f && SW.dir !== 'h') SW.dir = 'v'; };
 window.addEventListener('scroll', onScroll, { passive: true });
 render();
 onScroll();
