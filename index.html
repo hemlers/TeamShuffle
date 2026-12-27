@@ -392,6 +392,21 @@ body.board .team .row{font-size:18px;min-height:54px}body.board .team .av{width:
 @media(max-width:380px){.dock .btn-prom{padding:0 16px;font-size:16px}}
 .sh-h h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(min-width:720px) and (max-height:700px){.sheet{max-height:calc(100% - 40px)}}
+
+/* ---------- v13: Teams anpassen ---------- */
+.team-row .bib,.team-row .bib svg{width:28px;height:28px}
+.team-row{--inset:56px}
+.team-row>svg{width:18px;height:18px;flex:none}
+.swatches{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:12px;padding:16px}
+.swatch{position:relative;width:44px;height:44px;border-radius:50%;background:var(--c);box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);display:grid;place-items:center;justify-self:center;transition:transform .25s var(--spring)}
+.swatch:active{transform:scale(.9)}
+.swatch.on{box-shadow:inset 0 0 0 1px rgba(0,0,0,.12),0 0 0 3px var(--cell),0 0 0 5.5px var(--accent)}
+.swatch svg{width:20px;height:20px;color:#fff;filter:drop-shadow(0 1px 1px rgba(0,0,0,.4))}
+.swatch[data-c=white] svg,.swatch[data-c=yellow] svg{color:#1c1c1e;filter:none}
+.swatch i{position:absolute;right:-1px;top:-1px;width:12px;height:12px;border-radius:50%;background:var(--label2);box-shadow:0 0 0 2px var(--cell)}
+.team-prev{display:flex;flex-direction:column;align-items:center;gap:8px;padding:4px 0 18px}
+.team-prev b{font-size:22px;line-height:28px;font-weight:700}
+.bib.big,.bib.big svg{width:64px;height:64px}
 </style>
 </head>
 <body>
@@ -460,6 +475,15 @@ const Eng = (() => {
   function priority(o) {
     return (o.winOn && o.isWinner ? 1e9 : 0) + (o.wait || 0) * 1e4 + (o.fairOn ? Math.max(0, Math.min(9999, (o.maxGames || 0) - (o.games || 0))) : 0);
   }
+  // Eingestellte Teamgrößen an die Spielerzahl anpassen: fehlt jemand, verliert ein größtes Team einen Platz
+  // (bei Gleichstand per Los); sind mehr da, bekommt ein kleinstes Team einen dazu (ebenfalls per Los).
+  function fitSizes(sizes, n) {
+    const s = sizes.slice();
+    let total = s.reduce((a, b) => a + b, 0);
+    while (total > n && total > 0) { const mx = Math.max(...s), idx = s.map((v, i) => v === mx ? i : -1).filter(i => i >= 0); s[idx[randInt(idx.length)]]--; total--; }
+    while (total < n && s.length) { const mn = Math.min(...s), idx = s.map((v, i) => v === mn ? i : -1).filter(i => i >= 0); s[idx[randInt(idx.length)]]++; total++; }
+    return s;
+  }
   // Teamgrößen gleichmäßig; welches Team ggf. einen mehr hat, wird gemischt
   function sizes(n, T) {
     T = Math.max(1, Math.min(T, n));
@@ -502,9 +526,12 @@ const Eng = (() => {
     }
     return C;
   }
-  function score(members, C, n) {
+  // Jedes Team wird pro Mitspieler gewichtet (1/(Größe-1)). So zählt ein Spieler in einem größeren Team nicht mehr,
+  // und ungleich große Teams verschieben niemanden systematisch. Bei gleich großen Teams ändert sich nichts.
+  const weights = sz => sz.map(v => v > 1 ? 1 / (v - 1) : 1);
+  function score(members, C, n, w) {
     let s = 0;
-    for (const m of members) for (let i = 0; i < m.length; i++) for (let j = i + 1; j < m.length; j++) s += C[m[i] * n + m[j]];
+    members.forEach((m, t) => { let x = 0; for (let i = 0; i < m.length; i++) for (let j = i + 1; j < m.length; j++) x += C[m[i] * n + m[j]]; s += x * w[t]; });
     return s;
   }
   // Zufällige Startaufteilung, dann Tausch-Verbesserung in zufälliger Reihenfolge.
@@ -515,6 +542,7 @@ const Eng = (() => {
     if (flat) restarts = 1; // ohne Regeln: reines Mischen
     const pairs = [];
     for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) pairs.push([i, j]);
+    const w = weights(sz);
     let best = null, bestScore = Infinity, ties = 0;
     for (let r = 0; r < restarts; r++) {
       const perm = shuffle([...Array(n).keys()]);
@@ -527,9 +555,10 @@ const Eng = (() => {
         for (const [a, b] of shuffle(pairs)) {
           const ta = team[a], tb = team[b];
           if (ta === tb) continue;
-          let d = 0;
-          for (const x of members[ta]) if (x !== a) d += C[b * n + x] - C[a * n + x];
-          for (const x of members[tb]) if (x !== b) d += C[a * n + x] - C[b * n + x];
+          let da = 0, db = 0;
+          for (const x of members[ta]) if (x !== a) da += C[b * n + x] - C[a * n + x];
+          for (const x of members[tb]) if (x !== b) db += C[a * n + x] - C[b * n + x];
+          const d = da * w[ta] + db * w[tb];
           if (d < -1e-9) {
             team[a] = tb; team[b] = ta;
             members[ta][members[ta].indexOf(a)] = b;
@@ -538,7 +567,7 @@ const Eng = (() => {
           }
         }
       }
-      const s = score(members, C, n);
+      const s = score(members, C, n, w);
       if (s < bestScore - 1e-9) { best = members.map(m => m.slice()); bestScore = s; ties = 1; }
       else if (Math.abs(s - bestScore) < 1e-9) { ties++; if (randInt(ties) === 0) best = members.map(m => m.slice()); }
     }
@@ -564,13 +593,16 @@ const Eng = (() => {
     teams.forEach(t => { for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) { total++; if (!ps.count.get(key(t[i], t[j]))) fresh++; } });
     return { viol, total, fresh };
   }
-  return { randInt, rand01, shuffle, pick, fillUp, lineup, priority, sizes, key, pairStats, buildCost, assign, check };
+  return { randInt, rand01, shuffle, pick, fillUp, lineup, priority, fitSizes, sizes, key, pairStats, buildCost, assign, check };
 })();
 {
 const $ = s => document.querySelector(s);
 const RM = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const KEY = 'turnier-auslosung-v1';
-const TEAMS = [['Rot','var(--t-red)'],['Blau','var(--t-blue)'],['Gelb','var(--t-yellow)'],['Grün','var(--t-green)'],['Orange','var(--t-orange)'],['Lila','var(--t-purple)'],['Weiß','var(--t-white)'],['Schwarz','var(--t-black)']];
+const COLORS = { red: ['Rot', 'var(--t-red)'], blue: ['Blau', 'var(--t-blue)'], yellow: ['Gelb', 'var(--t-yellow)'], green: ['Grün', 'var(--t-green)'], orange: ['Orange', 'var(--t-orange)'], purple: ['Lila', 'var(--t-purple)'], white: ['Weiß', 'var(--t-white)'], black: ['Schwarz', 'var(--t-black)'], pink: ['Pink', 'var(--pink)'], teal: ['Türkis', 'var(--teal)'], indigo: ['Indigo', 'var(--indigo)'], gray: ['Grau', '#8e8e93'] };
+const DEFAULT_TEAMS = ['red', 'blue', 'yellow', 'green', 'orange', 'purple', 'white', 'black'];
+const defTeams = size => DEFAULT_TEAMS.map(c => ({ name: COLORS[c][0], color: c, size }));
+const colorOf = c => (COLORS[c] || COLORS.gray)[1];
 const SAMPLE = '';
 const WIN = 1e6;
 const sv = (p, o = '') => `<svg viewBox="0 0 24 24" aria-hidden="true" ${o}>${p}</svg>`;
@@ -635,6 +667,8 @@ function addPlayers(s, text) {
   return n;
 }
 /* Die eine Regel für die Töpfe: Sieger bleiben drin, dann wer am längsten wartet, Gleichstand entscheidet das Los. */
+const sizesOf = s => s.teams.slice(0, s.set.teams).map(t => t.size);
+const totalNeed = s => sizesOf(s).reduce((a, b) => a + b, 0);
 function gamesOf(s) {
   const g = {};
   s.history.forEach(r => r.teams.forEach(t => t.forEach(id => { g[id] = (g[id] || 0) + 1; })));
@@ -650,13 +684,13 @@ function scorer(s, winnerIds) {
 /* Die Töpfe nach der Regel neu füllen */
 function arrangePots(s, winnerIds) {
   const pool = s.players.filter(act);
-  const { play } = Eng.lineup(pool.map(p => p.id), s.set.teams * s.set.size, scorer(s, winnerIds));
+  const { play } = Eng.lineup(pool.map(p => p.id), totalNeed(s), scorer(s, winnerIds));
   const inSet = new Set(play);
   pool.forEach(p => { p.pot = inSet.has(p.id) ? 'in' : 'out'; });
 }
 /* Vor dem Auslosen: Topf „Spielen“ genau auf das Format bringen, eigene Änderungen bleiben sonst erhalten */
 function fitPots(s) {
-  const pool = s.players.filter(act), n = s.set.teams * s.set.size;
+  const pool = s.players.filter(act), n = totalNeed(s);
   const ins = pool.filter(p => p.pot === 'in'), outs = pool.filter(p => p.pot !== 'in');
   if (ins.length > n) { const { rest } = Eng.lineup(ins.map(p => p.id), n, scorer(s)); rest.forEach(id => { s.players.find(p => p.id === id).pot = 'out'; }); return -rest.length; }
   if (ins.length < n && outs.length) { const { play } = Eng.lineup(outs.map(p => p.id), n - ins.length, scorer(s)); play.forEach(id => { s.players.find(p => p.id === id).pot = 'in'; }); return play.length; }
@@ -667,7 +701,7 @@ function BUILTIN() {
 }
 const BUILT = new Set(['winners', 'fairtime', 'variety', 'balance']);
 function fresh() {
-  const s = { players: [], roles: ['TW', 'Trainer'], set: { teams: 4, size: 4 }, v5: true, v6: true, v7: true, mode: 'setup', board: false, phase: 'pots', cur: null, history: [],
+  const s = { players: [], roles: ['TW', 'Trainer'], set: { teams: 4, size: 4 }, teams: defTeams(4), v5: true, v6: true, v7: true, v8: true, mode: 'setup', board: false, phase: 'pots', cur: null, history: [],
     rules: BUILTIN().concat([{ id: 'r1', type: 'spread', role: 'TW', on: true }, { id: 'r2', type: 'spread', role: 'Trainer', on: true }]) };
   addPlayers(s, SAMPLE);
   arrangePots(s);
@@ -691,18 +725,29 @@ if (!S.v6) {
   BUILTIN().forEach(r => { if (!S.rules.some(x => x.type === r.type)) S.rules.push(r); });
   if (S.phase !== 'teams' || !S.cur) arrangePots(S);
 }
+if (!S.v8) {
+  S.v8 = true;
+  if (!Array.isArray(S.teams) || S.teams.length < 8) S.teams = defTeams(S.set.size || 4);
+}
 if (!S.v7) {
   S.v7 = true;
   S.mode = S.history.length || (S.phase === 'teams' && S.cur) ? 'live' : 'setup';
   delete S.tab;
 }
-const ui = { swiped: null, sheet: null, menu: false, ed: {}, sel: null, stack: [], toast: null, fs: false, edit: false, reveal: null, seg: 'table', ruleSheet: false, draft: { type: 'spread', role: 'TW', a: '', b: '' }, bulk: '', newRole: '', msg: '', mixing: false, alert: null };
+const ui = { te: {}, swiped: null, sheet: null, menu: false, ed: {}, sel: null, stack: [], toast: null, fs: false, edit: false, reveal: null, seg: 'table', ruleSheet: false, draft: { type: 'spread', role: 'TW', a: '', b: '' }, bulk: '', newRole: '', msg: '', mixing: false, alert: null };
 const P = id => S.players.find(p => p.id === id);
 S.rules = S.rules.filter(r => !(r.type === 'never' || r.type === 'always') || (P(r.a) && P(r.b)));
 const roleOf = id => (P(id) || {}).role || 'Spieler';
 const nameOf = id => (P(id) || {}).name || '–';
-const team = i => TEAMS[i % TEAMS.length];
-const need = () => S.set.teams * S.set.size;
+const team = i => { const t = S.teams[i % S.teams.length]; return [t.name, colorOf(t.color), t]; };
+const need = () => totalNeed(S);
+function fmtLabel() { const z = sizesOf(S), mn = Math.min(...z), mx = Math.max(...z); return mn === mx ? `${z.length} × ${mn}` : z.join(' + '); }
+function formatSec(info) {
+  const T = S.set.teams, z = sizesOf(S), mn = Math.min(...z), mx = Math.max(...z);
+  const step = `<div class="stepper"><button data-act="step" data-f="size" data-d="-1" aria-label="weniger" ${mn <= 2 ? 'disabled' : ''}>${I.minus}</button><i></i><button data-act="step" data-f="size" data-d="1" aria-label="mehr" ${mx >= 15 ? 'disabled' : ''}>${I.plus}</button></div>`;
+  const rows = S.teams.slice(0, T).map((t, i) => `<button class="row team-row" data-act="editTeam" data-i="${i}"><span class="bib" style="--c:${colorOf(t.color)}">${I.shirt}</span><span class="rl">${esc(t.name)}<small>${t.size} Spieler${mn !== mx && t.size === mx ? ' · Überzahl' : ''}${mn !== mx && t.size === mn && z.filter(v => v === mn).length < z.length / 2 ? ' · Unterzahl' : ''}</small></span>${I.chevR}</button>`).join('');
+  return section('Format', `<div class="row"><span class="rl">Teams</span><span class="big-v">${T}</span>${stepper('teams', T, 2, 8)}</div><div class="row"><span class="rl">Spieler pro Team</span><span class="big-v">${mn === mx ? mn : mn + '–' + mx}</span>${step}</div>${rows}`, `${info} Team antippen, um Name, Farbe oder Spielerzahl zu ändern.`);
+}
 function strengthFn() {
   const w = {}, g = {};
   S.history.forEach(r => r.teams.forEach((t, i) => t.forEach(id => { g[id] = (g[id] || 0) + 1; if (r.winners.includes(i)) w[id] = (w[id] || 0) + 1; })));
@@ -753,12 +798,12 @@ function vPots() {
   const T = S.set.teams, n = need(), d = ins.length, avail = ins.length + outs.length;
   let info;
   if (avail < n) info = `Nur ${avail} aktive Spieler für ${n} Plätze. Die Teams werden gleichmäßig kleiner.`;
-  else if (d === n) info = `Passt genau: ${T} Teams à ${S.set.size}.`;
+  else if (d === n) info = `Passt genau: ${fmtLabel()}.`;
   else if (d > n) info = `${d - n} zu viel im Topf „Spielen“. Beim Auslosen gehen ${d - n} nach der Regel in die Pause.`;
   else info = `Es fehlen ${n - d} im Topf „Spielen“. Beim Auslosen kommen ${n - d} nach der Regel aus der Pause dazu.`;
   const zone = (z, head, list, empty, foot, action = '') => `<section class="sec"><div class="sec-h"><h2>${head}</h2>${action}</div><div class="group zone" data-zone="${z}"><div class="toks${ui.mixing && z === 'in' ? ' jiggle' : ''}${z === 'off' ? ' off' : ''}">${list.length ? list.map(p => tok(p, z === 'off' ? 'activate' : 'toggle', true)).join('') : `<p class="empty">${empty}</p>`}</div></div>${foot ? `<p class="sec-f">${foot}</p>` : ''}</section>`;
   return `${lt(`Runde ${S.history.length + 1}`, 'Spieler zwischen den Töpfen hin und her ziehen oder antippen.')}
-  ${section('Format', `<div class="row"><span class="rl">Teams</span><span class="big-v">${T}</span>${stepper('teams', T, 2, 8)}</div><div class="row"><span class="rl">Spieler pro Team</span><span class="big-v">${S.set.size}</span>${stepper('size', S.set.size, 2, 15)}</div>`, info)}
+  ${formatSec(info)}
   <div class="pots">
     ${zone('in', `<span class="sdot" style="--c:var(--green)"></span>Spielen <span class="cnt">${d}/${n}</span>`, ins, 'Hierher ziehen', '', '<button class="link" data-act="arrange">Neu verteilen</button>')}
     ${zone('out', `<span class="sdot" style="--c:var(--orange)"></span>Pause <span class="cnt">${outs.length}</span>`, outs, 'Niemand pausiert', `${ruleSummary()} Die Uhr zeigt, wie viele Runden jemand schon wartet.`, outs.length ? '<button class="link" data-act="allIn">Alle spielen</button>' : '')}
@@ -837,7 +882,7 @@ function vSetup() {
   const fmt = here < 2 ? 'Mindestens 2 Spieler auf „dabei“ stellen.' : here >= n ? `${n} spielen pro Runde, ${here - n} pausieren.` : `Nur ${here} dabei für ${n} Plätze. Die Teams werden gleichmäßig kleiner.`;
   return `${lt('Neues Turnier', 'Wer ist heute da? Format wählen, dann starten.')}
   <div class="setup-grid"><div class="col-a">
-  ${section('Format', `<div class="row"><span class="rl">Teams</span><span class="big-v">${T}</span>${stepper('teams', T, 2, 8)}</div><div class="row"><span class="rl">Spieler pro Team</span><span class="big-v">${S.set.size}</span>${stepper('size', S.set.size, 2, 15)}</div>`, fmt)}
+  ${formatSec(fmt)}
   ${section('Regeln', `<button class="row link-like" data-act="openRules"><span class="rl">${rulesShort()}</span>${I.chevR}</button>`)}
   </div><div class="col-b">
   ${section(`Kader <span class="cnt">${here} von ${S.players.length} dabei</span>`, rosterList(), 'Spieler antippen zum Bearbeiten. Nach rechts wischen für Bearbeiten oder Löschen. Der Schalter legt fest, wer heute dabei ist.', `<button class="link plus-l" data-act="addP">${I.plus}Hinzufügen</button>`, 'roster')}
@@ -923,7 +968,17 @@ function sheetEdit() {
     <div class="row"><span class="rl">Dabei</span>${sw(e.active !== false, 'edActive', 'x', 'Dabei')}</div>`, e.err ? `<span class="errtxt">${esc(e.err)}</span>` : (e.id ? 'Name, Rolle und „dabei“ lassen sich jederzeit ändern. Die Statistik bleibt.' : 'Neue Rollen legst du unter „Regeln“ an.'))}
   ${e.id ? `<button class="destr-wide" data-act="delP" data-id="${e.id}">Spieler löschen</button>` : ''}`;
 }
+function sheetTeam() {
+  const e = ui.te, z = sizesOf(S), others = z.filter((v, k) => k !== e.i);
+  const sw8 = Object.keys(COLORS).map(c => { const used = S.teams.findIndex((x, k) => k !== e.i && k < S.set.teams && x.color === c); return `<button class="swatch${c === e.color ? ' on' : ''}" data-act="teColor" data-c="${c}" style="--c:${COLORS[c][1]}" aria-label="${COLORS[c][0]}" aria-pressed="${c === e.color}">${c === e.color ? I.check : ''}${used >= 0 && c !== e.color ? `<i title="schon bei ${esc(S.teams[used].name)}"></i>` : ''}</button>`; }).join('');
+  const hint = others.length && e.size > Math.max(...others) ? 'Dieses Team spielt in Überzahl.' : others.length && e.size < Math.min(...others) ? 'Dieses Team spielt in Unterzahl.' : '';
+  return `<div class="team-prev"><span class="bib big" style="--c:${colorOf(e.color)}">${I.shirt}</span><b>${esc(e.name || COLORS[e.color][0])}</b></div>
+  ${section('', `<div class="row"><span class="rl">Name</span><input class="in right" id="teName" data-f="teName" value="${esc(e.name)}" placeholder="${esc(COLORS[e.color][0])}" aria-label="Teamname" enterkeyhint="done" autocomplete="off"></div>`)}
+  ${section('Farbe', `<div class="swatches">${sw8}</div>`, 'Ist eine Farbe schon vergeben, tauschen die beiden Teams ihre Farben.')}
+  ${section('Spieler in diesem Team', `<div class="row"><span class="rl">Anzahl</span><span class="big-v">${e.size}</span><div class="stepper"><button data-act="teSize" data-d="-1" aria-label="weniger" ${e.size <= 2 ? 'disabled' : ''}>${I.minus}</button><i></i><button data-act="teSize" data-d="1" aria-label="mehr" ${e.size >= 15 ? 'disabled' : ''}>${I.plus}</button></div></div><button class="row link-row" data-act="teSame">${I.plusC}<span>Für alle Teams übernehmen</span></button>`, hint || 'Fehlen Spieler, verliert zuerst das größte Team einen Platz. Wer im größeren Team landet, entscheidet das Los.')}`;
+}
 const SHEETS = {
+  team: () => ({ title: 'Team', right: `<button class="gbtn circ tint" data-act="teSave" aria-label="Sichern">${I.check}</button>`, body: sheetTeam() }),
   stats: () => ({ title: 'Statistik', body: sheetStats() }),
   kader: () => ({ title: 'Kader', right: `<button class="gbtn circ tint" data-act="addP" aria-label="Spieler hinzufügen">${I.plus}</button>`, body: section(`Spieler <span class="cnt">${S.players.filter(act).length} von ${S.players.length} dabei</span>`, rosterList(), 'Antippen zum Bearbeiten, nach rechts wischen für Bearbeiten oder Löschen. Schalter aus heißt: wird nicht mehr ausgelost.', '', 'roster') }),
   rules: () => ({ title: 'Regeln', body: sheetRules() }),
@@ -988,7 +1043,7 @@ function dock() {
     return `<button class="gbtn glass big-h" data-act="pickCancel">Abbrechen</button>${inTeam ? `<button class="btn-prom pause-b" data-act="toPause">In die Pause</button>` : ''}`;
   }
   if (S.phase !== 'teams' || !S.cur) {
-    return `<button class="btn-prom" data-act="draw" ${S.players.filter(act).length < 2 || ui.mixing ? 'disabled' : ''}>${ui.mixing ? '<span class="spin"></span>Wird gemischt …' : `${I.shuffle}Auslosen · ${S.set.teams} × ${S.set.size}`}</button>`;
+    return `<button class="btn-prom" data-act="draw" ${S.players.filter(act).length < 2 || ui.mixing ? 'disabled' : ''}>${ui.mixing ? '<span class="spin"></span>Wird gemischt …' : `${I.shuffle}Auslosen · ${fmtLabel()}`}</button>`;
   }
   return `<button class="gbtn circ glass big-c" data-act="remix" aria-label="Gleiche Spieler neu mischen, ohne zu speichern" title="Nur neu mischen, ohne Speichern (R)">${I.remix}</button><button class="btn-prom" data-act="next" title="Speichern und neu auslosen (Enter)">${I.shuffle}Neu auslosen</button>`;
 }
@@ -1054,7 +1109,7 @@ function drawTeams(fast) {
   const play = S.players.filter(p => act(p) && p.pot === 'in').map(p => p.id);
   ui.mixing = false;
   if (play.length < 2) { render(); return; }
-  const sz = Eng.sizes(play.length, S.set.teams);
+  const sz = Eng.fitSizes(sizesOf(S), play.length);
   const C = Eng.buildCost(play, roleOf, S.rules, Eng.pairStats(S.history), strengthFn());
   const teams = Eng.assign(play.length, sz, C).teams.map(m => m.map(i => play[i]));
   S.cur = { teams, winners: [] };
@@ -1117,12 +1172,41 @@ function closeSwipe() {
 function closeEdit() { ui.sheet = ui.ed.back || null; ui.ed = {}; }
 
 /* Aktionen, die den Spielstand ändern, landen vorher im Rückgängig-Stapel */
-const UNDOABLE = new Set(['toPause', 'toggle', 'allIn', 'arrange', 'step', 'back', 'win', 'active', 'activate', 'ruleOn', 'ruleDel', 'delRole', 'ruleAdd', 'addRole']);
+const UNDOABLE = new Set(['step', 'toPause', 'toggle', 'allIn', 'arrange', 'step', 'back', 'win', 'active', 'activate', 'ruleOn', 'ruleDel', 'delRole', 'ruleAdd', 'addRole']);
 const A = {
   toggle: el => { const p = P(el.dataset.id); if (p) p.pot = p.pot === 'in' ? 'out' : 'in'; render(); },
   allIn: () => { S.players.forEach(p => { if (act(p)) p.pot = 'in'; }); render({ stagger: 10 }); },
   arrange: () => { arrangePots(S); render({ stagger: 6 }); },
-  step: el => { const f = el.dataset.f, lim = f === 'teams' ? [2, 8] : [2, 15]; S.set[f] = Math.min(lim[1], Math.max(lim[0], S.set[f] + +el.dataset.d)); if (S.mode === 'live' && S.phase !== 'teams') arrangePots(S); render(); },
+  step: el => {
+    const f = el.dataset.f, d = +el.dataset.d;
+    if (f === 'teams') {
+      const T = Math.min(8, Math.max(2, S.set.teams + d));
+      const base = Math.min(...sizesOf(S));
+      for (let i = S.set.teams; i < T; i++) S.teams[i].size = base;
+      S.set.teams = T;
+    } else {
+      const z = sizesOf(S);
+      if ((d < 0 && Math.min(...z) <= 2) || (d > 0 && Math.max(...z) >= 15)) return;
+      S.teams.slice(0, S.set.teams).forEach(t => { t.size += d; });
+    }
+    S.set.size = Math.min(...sizesOf(S));
+    if (S.mode === 'live' && S.phase !== 'teams') arrangePots(S);
+    render();
+  },
+  editTeam: el => { const i = +el.dataset.i, t = S.teams[i]; ui.te = { i, name: t.name, color: t.color, size: t.size }; ui.sheet = 'team'; render(); },
+  teColor: el => { const old = ui.te.color, nc = el.dataset.c; if (!ui.te.name.trim() || ui.te.name === (COLORS[old] || [''])[0]) ui.te.name = COLORS[nc][0]; ui.te.color = nc; render(); },
+  teSize: el => { ui.te.size = Math.min(15, Math.max(2, ui.te.size + +el.dataset.d)); render(); },
+  teSame: () => { const z = S.teams.slice(0, S.set.teams); const v = ui.te.size; remember(); z.forEach(t => { t.size = v; }); S.set.size = v; if (S.mode === 'live' && S.phase !== 'teams') arrangePots(S); ui.sheet = null; render(); },
+  teSave: () => {
+    const e = ui.te, t = S.teams[e.i];
+    remember();
+    const other = S.teams.findIndex((x, k) => k !== e.i && k < Math.max(S.set.teams, e.i + 1) && x.color === e.color);
+    if (other >= 0) { const o = S.teams[other]; if (o.name === COLORS[o.color][0]) o.name = COLORS[t.color][0]; o.color = t.color; }
+    t.name = e.name.trim() || COLORS[e.color][0]; t.color = e.color; t.size = e.size;
+    S.set.size = Math.min(...sizesOf(S));
+    if (S.mode === 'live' && S.phase !== 'teams') arrangePots(S);
+    ui.sheet = null; render();
+  },
   draw: startDraw,
   next: nextRound,
   remix: () => { remember(); drawTeams(true); },
@@ -1232,7 +1316,8 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('input', e => {
   const el = e.target, f = el.dataset.f;
-  if (f === 'edName') { ui.ed.name = el.value; if (ui.ed.err) { ui.ed.err = ''; } }
+  if (f === 'teName') { ui.te.name = el.value; const b = document.querySelector('.team-prev b'); if (b) b.textContent = el.value || COLORS[ui.te.color][0]; }
+  else if (f === 'edName') { ui.ed.name = el.value; if (ui.ed.err) { ui.ed.err = ''; } }
   else if (f === 'edBulk') ui.ed.bulk = el.value;
   else if (f === 'newRole') ui.newRole = el.value;
 });
@@ -1257,6 +1342,7 @@ document.addEventListener('keydown', e => {
   }
   const t = e.target, field = t.closest && t.closest('input,textarea,select');
   if (e.key === 'Enter' && t.id === 'edName') { e.preventDefault(); A.edSave(); return; }
+  if (e.key === 'Enter' && t.id === 'teName') { e.preventDefault(); A.teSave(); return; }
   if (e.key === 'Enter' && t.id === 'newRole') { remember(); A.addRole(); return; }
   if ((e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z') && !field) { e.preventDefault(); undo(); return; }
   if (field || ui.alert || ui.sheet || ui.menu || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1311,7 +1397,7 @@ document.addEventListener('touchstart', e => { const f = e.target.closest && e.t
 document.addEventListener('touchmove', e => { if (SW.f) swMove(e.touches[0].clientX, e.touches[0].clientY, e); }, { passive: false });
 document.addEventListener('touchend', () => { if (SW.f) swEnd(); });
 document.addEventListener('touchcancel', () => { if (SW.f) { SW.dir = null; swEnd(); } });
-document.addEventListener('click', e => { if (SW.suppress) { SW.suppress = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+document.addEventListener('click', e => { if (SW.suppress) { SW.suppress = false; if (e.target.closest && e.target.closest('.srow')) { e.stopImmediatePropagation(); e.preventDefault(); } } }, true);
 
 /* ---------- Ziehen und Ablegen (Maus und Touch) ---------- */
 const DR = { src: null };
@@ -1372,7 +1458,7 @@ document.addEventListener('touchstart', e => { const el = e.target.closest && e.
 document.addEventListener('touchmove', e => { if (!DR.src) return; const t = e.touches[0]; if (DR.active) e.preventDefault(); dragMove(t.clientX, t.clientY); }, { passive: false });
 document.addEventListener('touchend', e => { if (!DR.src) return; if (DR.active) e.preventDefault(); dragFinish(false); }, { passive: false });
 document.addEventListener('touchcancel', () => { if (DR.src) dragFinish(true); });
-document.addEventListener('click', e => { if (DR.suppress) { DR.suppress = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+document.addEventListener('click', e => { if (DR.suppress) { DR.suppress = false; if (e.target.closest && e.target.closest('[data-zone],[data-drag]')) { e.stopImmediatePropagation(); e.preventDefault(); } } }, true);
 document.addEventListener('contextmenu', e => { if (e.target.closest && e.target.closest('[data-drag]')) e.preventDefault(); });
 
 const onScroll = () => { $('#nav').classList.toggle('scrolled', window.scrollY > 30); if (SW.f && SW.dir !== 'h') SW.dir = 'v'; };
